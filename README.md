@@ -1,33 +1,19 @@
 # suumo-weekly-tracker
 
-指定した検索条件に合う物件をSUUMOから毎日クロールし、同一住戸の名寄せ・坪単価/平米単価の算出・前回差分検知を行ったうえで、Googleスプレッドシートの更新とSlackへのサマリー通知を自動実行するツールです。
-
-## ディレクトリ構成
-
-```text
-suumo-weekly-tracker/
-├── pyproject.toml                              # uv プロジェクト・依存関係定義
-├── .python-version                             # Pythonバージョン指定 (3.12)
-├── .env.example                                # 環境変数テンプレート
-├── .gitignore                                  # Git除外設定 (.env, service_account.json 等)
-├── src/
-│   └── suumo_weekly_tracker/
-│       ├── __init__.py
-│       └── main.py                             # クローリング・集計・シート更新・Slack通知本体
-└── templates/
-    └── com.user.suumo-tracker.plist.example    # macOS launchd 日次実行用テンプレート
-```
+SUUMOの検索結果を日次で取得し、中古マンションの掲載履歴と坪単価ランキングをGoogleスプレッドシートに記録するツールです。物件名・専有面積・間取り・築年月が一致する掲載をまとめ、最安値の掲載を採用します。取得日より前の直近の履歴と販売価格を比較し、新着・値下げ・値上げ・据置を表示します。
 
 ## セットアップ手順
 
-### 1. 依存パッケージのインストール (`uv`)
+### 1. 依存パッケージのインストール
+
+`uv` を使います。プロジェクトの既定のPythonバージョンは3.12です。
 
 ```bash
 cd suumo-weekly-tracker
 uv sync
 ```
 
-### 2. Googleスプレッドシート & サービスアカウントの準備
+### 2. Googleスプレッドシートとサービスアカウントの準備
 
 1. Google Cloud Console でプロジェクトを作成し、**Google Sheets API** を有効化します。
 2. サービスアカウントを作成して JSON キーをダウンロードし、プロジェクトルートに `service_account.json` として配置します（`.gitignore` に登録済みです）。
@@ -35,45 +21,85 @@ uv sync
 
 ### 3. 環境変数の設定
 
-`.env.example` をコピーして `.env` を作成し、各種設定値を記入します。
+初回は `.env.example` をコピーして `.env` を作成します。
 
 ```bash
 cp .env.example .env
 ```
 
-- `SUUMO_SEARCH_URL`: 検索条件を適用したPC版SUUMO一覧ページのURL
-- `SPREADSHEET_ID`: スプレッドシートURLの `/d/` と `/edit` の間のID
-- `GOOGLE_CREDENTIALS_PATH`: `service_account.json` のパス
-- `SLACK_WEBHOOK_URL`: Slack Incoming Webhook のURL
+| 環境変数 | 設定内容 |
+| --- | --- |
+| `SUUMO_SEARCH_URL` | 取得するPC版SUUMOの検索結果一覧URL。テンプレートの例は仙台市の中古マンション（80㎡以上・徒歩10分以内・築15年以内）です。 |
+| `SPREADSHEET_ID` | 出力先スプレッドシートのURLで、`/d/` と `/edit` の間にあるID。 |
+| `GOOGLE_CREDENTIALS_PATH` | サービスアカウントのJSONキーへのパス。既定値は `service_account.json`。 |
+| `SUUMO_DATA_DIR` | 取得データと保留中の更新の保存先。既定値は `.suumo-data`。相対パスは実行時の作業ディレクトリを基準にします。 |
+| `SLACK_WEBHOOK_URL` | Slack Incoming WebhookのURL。通知を使わない場合は `.env` の見本のURLを削除するか、値を空にします。 |
 
-### 4. 手動実行テスト
+## 手動実行と出力
+
+プロジェクトルートから実行します。取得日には日本時間の日付を使います。
 
 ```bash
 uv run suumo-tracker
 ```
 
-実行後、スプレッドシートに `Summary_Ranking` と `Raw_History` の2つのタブが生成され、Slackにレポートが通知されることを確認してください。
+初回の同期時に、スプレッドシートに次のタブが作成されます。
+
+| タブ | 内容 |
+| --- | --- |
+| `Raw_History` | 名寄せ後の物件を取得日ごとに追記します。販売価格、坪単価、平米単価、掲載枠数などを記録します。 |
+| `Summary_Ranking` | 最新取得日の物件を坪単価の昇順に表示します。同じ坪単価の物件は徒歩分数の昇順です。各物件のステータスと前回からの価格差も表示します。 |
+
+タブの1行目には既定のヘッダーを使います。メモや数式は別タブかO列以降に配置してください。自動更新はA〜N列の履歴追記先とランキングの管理行に限られます。
+
+Slackを設定すると、履歴を新たに追記した際に新着・値下げ各最大5件と坪単価の上位5件を通知します。レポートの見出しと検索条件の表記は、テンプレートの仙台市向けの内容に固定されています。
 
 ## 履歴の保存と再送
 
-- 完了したクロールの取得データは、Googleに接続する前に `.suumo-data/<スプレッドシートID>/snapshots/YYYY-MM-DD.json` に保存されます。任意の保存先を使う場合は `SUUMO_DATA_DIR` を設定し、手動実行と定期実行で同じパスを指定してください。
-- `Raw_History` は取得日ごとに追記します。保存済みの日付はスキップします。`Summary_Ranking` は最新取得日の管理データ行（A〜N列）を更新します。
-- 書き込みの成否を確認できなかった場合、`pending.json` から同じ範囲を照合してから再送します。範囲内に別の編集が見つかった場合は停止します。保留ファイルとシートを照合するまで、保留ファイルは削除せずに保管してください。
+検索結果の全ページを取得できたことを確認し、有効な物件が1件以上ある場合に、Google Sheetsに接続する前に `.suumo-data/<スプレッドシートID>/snapshots/YYYY-MM-DD.json` に保存します。同じ日に再実行すると保存済みのデータを使います。手動実行と定期実行では同じ `SUUMO_DATA_DIR` を使ってください。
 
-保存済みの未反映データを再送する場合は、取得日を指定します。
+保存済みデータを同期するには、取得日を指定します。
 
 ```bash
-uv run suumo-tracker --date 2026-12-04
+uv run suumo-tracker --date 2026-01-15
 ```
 
-登録済みの最新日より古い日付を再送すると、その日の履歴だけを追記します。同日分の訂正が必要な場合は、シートのコピーを取ってから対象日の履歴を訂正してください。当該日が最新の場合はランキングも訂正します。
+`--date` は指定日のローカルファイルを読み込みます。履歴に登録済みの日付はスキップします。登録済みの最新日より古い日付を同期すると、その日の履歴だけが追記されます。
+
+Google Sheetsとの通信が一時的に失敗した場合は自動で再試行します。書き込み結果を確認できなかった場合は、次の同期時に `.suumo-data/<スプレッドシートID>/pending.json` の対象範囲をシートと照合し、必要に応じて再送します。範囲内に別の編集が見つかった場合は停止するため、保留ファイルを残したままシートとの差分を確認してください。
+
+登録済みデータの訂正が必要な場合は、シートのコピーを取ってから対象日の履歴を訂正してください。対象日が最新の場合はランキングも訂正します。
 
 ## 日次自動実行の設定（macOS `launchd`）
 
-自宅ネットワークから毎日 8:00（Macのローカル時刻）に自動実行する場合、`templates/com.user.suumo-tracker.plist.example` のパスを環境に合わせて書き換え、`~/Library/LaunchAgents/` に配置してロードします。Macへのログインが必要です。実行時刻にスリープしていた場合は、復帰後に実行されます。
+テンプレートでは毎日8:00（Macのローカル時刻）に実行します。Macへのログインが必要です。実行時刻にスリープしていた場合は、復帰後に実行されます。
 
 ```bash
+mkdir -p ~/Library/LaunchAgents
 cp templates/com.user.suumo-tracker.plist.example ~/Library/LaunchAgents/com.user.suumo-tracker.plist
-# ※ エディタで /REPLACE/WITH/PATH/TO/... を実際のパス（`which uv` や `pwd` の結果）に置換してください
+# コピーしたファイル内のプレースホルダーを実際の絶対パスに変更します。
+# uv のパスは command -v uv、プロジェクトルートは pwd で確認できます。
+plutil -lint ~/Library/LaunchAgents/com.user.suumo-tracker.plist
 launchctl load ~/Library/LaunchAgents/com.user.suumo-tracker.plist
+```
+
+テンプレートでは、実行結果をプロジェクトルートの `stdout.log`、エラーを `stderr.log` に出力します。
+
+## ディレクトリ構成
+
+| パス | 役割 |
+| --- | --- |
+| `src/suumo_weekly_tracker/main.py` | SUUMOからの取得、コマンドの実行、Slack通知 |
+| `src/suumo_weekly_tracker/ranking.py` | 住戸の名寄せ、前回価格との比較、ランキング |
+| `src/suumo_weekly_tracker/sheets.py` | Google Sheetsへの同期と再試行 |
+| `src/suumo_weekly_tracker/state.py` | ローカル保存と同時実行の防止 |
+| `tests/test_data_safety.py` | 取得の完全性、ローカル保存、シート更新のテスト |
+| `templates/com.user.suumo-tracker.plist.example` | macOSの日次実行用テンプレート |
+
+## テスト
+
+既存テストは外部サービスへの接続なしで実行できます。
+
+```bash
+uv run python -m unittest discover -s tests -v
 ```
