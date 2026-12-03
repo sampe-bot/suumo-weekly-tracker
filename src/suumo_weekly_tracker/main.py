@@ -1,17 +1,23 @@
+import logging
 import os
 import re
 import time
 import unicodedata
+from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, TypeVar
 
 import gspread
 import httpx
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from google.auth.exceptions import TransportError
 from google.oauth2.service_account import Credentials
+from gspread.exceptions import APIError
+from requests.exceptions import ChunkedEncodingError, ConnectionError, SSLError, Timeout
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 SUUMO_SEARCH_URL = os.getenv("SUUMO_SEARCH_URL")
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID")
@@ -198,6 +204,79 @@ def deduplicate_and_rank(
 # ==========================================
 # 4. Googleスプレッドシート連携
 # ==========================================
+T = TypeVar("T")
+
+
+def retry_google_request(operation: str, request: Callable[[], T]) -> T:
+    delays = (2, 4)
+    for delay in delays:
+        try:
+            return request()
+        except APIError as exc:
+            if exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                raise
+        except SSLError:
+            raise
+        except (TransportError, Timeout, ConnectionError, ChunkedEncodingError) as exc:
+            if isinstance(exc.__cause__, SSLError):
+                raise
+
+        logger.warning("%sで一時的な通信エラーが発生したため、%s秒後に再試行します。", operation, delay)
+        time.sleep(delay)
+
+    return request()
+
+
+def get_or_create_worksheet(
+    spreadsheet: gspread.Spreadsheet, title: str, rows: int
+) -> gspread.Worksheet:
+    def find_or_create() -> gspread.Worksheet:
+        try:
+            return spreadsheet.worksheet(title)
+        except gspread.WorksheetNotFound:
+            pass
+
+        try:
+            return spreadsheet.add_worksheet(title=title, rows=rows, cols=15)
+        except APIError as exc:
+            if exc.response.status_code != 400:
+                raise
+            # 作成が遅れて完了した場合、同名のタブを取得する。
+            try:
+                return spreadsheet.worksheet(title)
+            except gspread.WorksheetNotFound:
+                raise exc from None
+
+    return retry_google_request(f"シート「{title}」の取得・作成", find_or_create)
+
+
+def replace_worksheet_values(
+    sheet_id: int, rows: Sequence[Sequence[str | int | float]]
+) -> dict[str, Any]:
+    # タブ全体を範囲に指定し、rows に含まれない古い値も同時に消去する。
+    return {
+        "updateCells": {
+            "range": {"sheetId": sheet_id},
+            "fields": "userEnteredValue",
+            "rows": [
+                {
+                    "values": [
+                        {
+                            "userEnteredValue": {
+                                "stringValue" if isinstance(value, str) else "numberValue": value
+                            }
+                        }
+                        if value != ""
+                        else {}
+                        for value in row
+                    ]
+                }
+                for row in rows
+            ],
+        }
+    }
+
+
 def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Raw履歴から前回データを取得し、名寄せ後にSummaryとRawタブを更新する"""
     if not SPREADSHEET_ID:
@@ -206,19 +285,14 @@ def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Di
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     creds = Credentials.from_service_account_file(GOOGLE_CREDENTIALS_PATH, scopes=scopes)
     client = gspread.authorize(creds)
-    sh = client.open_by_key(SPREADSHEET_ID)
+    client.set_timeout((5, 30))
+    sh = retry_google_request(
+        "スプレッドシートへの接続", lambda: client.open_by_key(SPREADSHEET_ID)
+    )
+    ws_raw = get_or_create_worksheet(sh, "Raw_History", rows=2000)
+    ws_summary = get_or_create_worksheet(sh, "Summary_Ranking", rows=200)
 
-    try:
-        ws_raw = sh.worksheet("Raw_History")
-    except gspread.WorksheetNotFound:
-        ws_raw = sh.add_worksheet(title="Raw_History", rows=2000, cols=15)
-
-    try:
-        ws_summary = sh.worksheet("Summary_Ranking")
-    except gspread.WorksheetNotFound:
-        ws_summary = sh.add_worksheet(title="Summary_Ranking", rows=200, cols=15)
-
-    all_raw_rows = ws_raw.get_all_values()
+    all_raw_rows = retry_google_request("履歴の読み込み", ws_raw.get_all_values)
     raw_header = [
         "取得日",
         "ユニークID",
@@ -237,7 +311,7 @@ def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Di
     ]
 
     prev_prices: Dict[str, float] = {}
-    kept_history_rows = [raw_header]
+    kept_history_rows: list[Sequence[str | int | float]] = [raw_header]
 
     if len(all_raw_rows) > 1:
         past_dates = sorted({r[0] for r in all_raw_rows[1:] if r[0] and r[0] < today_str})
@@ -277,9 +351,6 @@ def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Di
                 item["url"],
             ]
         )
-    ws_raw.clear()
-    ws_raw.update(values=kept_history_rows, range_name="A1")
-
     summary_header = [
         "順位",
         "ステータス",
@@ -296,7 +367,7 @@ def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Di
         "SUUMO URL",
         "更新日",
     ]
-    summary_rows = [summary_header]
+    summary_rows: list[Sequence[str | int | float]] = [summary_header]
     for item in ranked_items:
         diff_str = f"{item['price_diff']:+.1f}" if item["price_diff"] != 0 else "0"
         summary_rows.append(
@@ -317,8 +388,13 @@ def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Di
                 today_str,
             ]
         )
-    ws_summary.clear()
-    ws_summary.update(values=summary_rows, range_name="A1")
+    body = {
+        "requests": [
+            replace_worksheet_values(ws_raw.id, kept_history_rows),
+            replace_worksheet_values(ws_summary.id, summary_rows),
+        ]
+    }
+    retry_google_request("履歴とランキングの更新", lambda: sh.batch_update(body))
 
     return {
         "ranked_items": ranked_items,
