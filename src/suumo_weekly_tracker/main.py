@@ -1,28 +1,28 @@
-import logging
+import argparse
+import json
 import os
 import re
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
-from datetime import datetime
-from typing import Any, Dict, List, TypeVar
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
 
-import gspread
 import httpx
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from google.auth.exceptions import TransportError
-from google.oauth2.service_account import Credentials
-from gspread.exceptions import APIError
-from requests.exceptions import ChunkedEncodingError, ConnectionError, SSLError, Timeout
+
+from .sheets import sync_with_spreadsheet
+from .state import run_lock, write_json
 
 load_dotenv()
-logger = logging.getLogger(__name__)
 
 SUUMO_SEARCH_URL = os.getenv("SUUMO_SEARCH_URL")
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID")
 GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "service_account.json")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
+SUUMO_DATA_DIR = Path(os.getenv("SUUMO_DATA_DIR") or ".suumo-data")
 
 HEADERS = {
     "User-Agent": (
@@ -85,24 +85,42 @@ def fetch_all_properties(base_url: str) -> List[Dict[str, Any]]:
         raise ValueError("環境変数 SUUMO_SEARCH_URL が設定されていません。")
 
     raw_items: List[Dict[str, Any]] = []
+    url = httpx.URL(base_url)
     page = 1
+    expected_count = None
+    seen_count = 0
+    seen_pages: set[tuple[str, ...]] = set()
 
     with httpx.Client(headers=HEADERS, timeout=30.0, follow_redirects=True) as client:
         while True:
-            url = f"{base_url}&page={page}" if "?" in base_url else f"{base_url}?page={page}"
-            resp = client.get(url)
+            resp = client.get(url.copy_set_param("page", page))
             resp.raise_for_status()
             soup = BeautifulSoup(resp.text, "html.parser")
 
-            units = soup.select("div.property_unit")
-            if not units:
-                break
+            counts = {
+                int(match[1].replace(",", ""))
+                for node in soup.select(".pagination_set-hit")
+                if (match := re.fullmatch(r"([\d,]+)\s*件", normalize_text(node.get_text())))
+            }
+            if len(counts) != 1:
+                raise RuntimeError(f"SUUMOの検索結果件数を確認できませんでした ({page}ページ目)。")
+            count = counts.pop()
+            if expected_count is None:
+                expected_count = count
+            if count != expected_count:
+                raise RuntimeError("クロール中にSUUMOの検索結果件数が変わりました。")
 
+            units = soup.select("div.property_unit")
+            if not units and expected_count:
+                raise RuntimeError(f"SUUMOの物件一覧を取得できませんでした ({page}ページ目)。")
+
+            page_links = []
             for unit in units:
                 title_el = unit.select_one("h2.property_unit-title a")
-                if not title_el:
-                    continue
-                href = title_el.get("href", "")
+                href = title_el.get("href") if title_el else None
+                if not href:
+                    raise RuntimeError(f"SUUMOの物件リンクを取得できませんでした ({page}ページ目)。")
+                page_links.append(href)
                 detail_url = f"https://suumo.jp{href}" if href.startswith("/") else href
 
                 info_map: Dict[str, str] = {}
@@ -115,8 +133,10 @@ def fetch_all_properties(base_url: str) -> List[Dict[str, Any]]:
                 # 広告文を含む見出しより、SUUMOの「物件名」欄を優先する。
                 name = info_map.get("物件名") or normalize_text(title_el.text)
 
-                price_man = parse_price_man(info_map.get("販売価格", ""))
-                area_m2 = parse_area(info_map.get("専有面積", ""))
+                if not info_map.get("販売価格") or not info_map.get("専有面積"):
+                    raise RuntimeError(f"SUUMOの価格または面積の欄を確認できませんでした ({page}ページ目)。")
+                price_man = parse_price_man(info_map["販売価格"])
+                area_m2 = parse_area(info_map["専有面積"])
                 if price_man <= 0 or area_m2 <= 0:
                     continue
 
@@ -151,7 +171,17 @@ def fetch_all_properties(base_url: str) -> List[Dict[str, Any]]:
                 )
 
             next_link = soup.select_one("div.pagination p.pagination-parts a:-soup-contains('次へ')")
-            if not next_link:
+            signature = tuple(page_links)
+            if signature in seen_pages:
+                raise RuntimeError(f"SUUMOから同じ検索結果ページが返されました ({page}ページ目)。")
+            seen_pages.add(signature)
+            seen_count += len(units)
+            has_next = bool(next_link and next_link.get("href"))
+            if seen_count > expected_count or has_next != (seen_count < expected_count):
+                raise RuntimeError(
+                    f"SUUMOの検索結果に未取得または重複したページがあります ({seen_count}/{expected_count}件)。"
+                )
+            if not has_next:
                 break
 
             page += 1
@@ -161,250 +191,7 @@ def fetch_all_properties(base_url: str) -> List[Dict[str, Any]]:
 
 
 # ==========================================
-# 3. 名寄せ・前回差分検知・ランキング算出
-# ==========================================
-def deduplicate_and_rank(
-    raw_items: List[Dict[str, Any]], prev_prices: Dict[str, float]
-) -> List[Dict[str, Any]]:
-    """同一住戸を最安値で名寄せし、前回価格との比較と坪単価ランキングを行う"""
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for item in raw_items:
-        grouped.setdefault(item["unique_id"], []).append(item)
-
-    deduped: List[Dict[str, Any]] = []
-    for uid, group in grouped.items():
-        group.sort(key=lambda x: x["price_man"])
-        rep = group[0].copy()
-        rep["listing_count"] = len(group)
-
-        if uid not in prev_prices:
-            rep["status"] = "🆕 新着"
-            rep["price_diff"] = 0.0
-        else:
-            diff = round(rep["price_man"] - prev_prices[uid], 1)
-            rep["price_diff"] = diff
-            if diff < 0:
-                rep["status"] = "📉 値下げ"
-            elif diff > 0:
-                rep["status"] = "📈 値上げ"
-            else:
-                rep["status"] = "➖ 据置"
-
-        deduped.append(rep)
-
-    # 第1キー: 坪単価(昇順), 第2キー: 徒歩分数(昇順)
-    deduped.sort(key=lambda x: (x["tsubo_price"], x["walk_min"]))
-
-    for idx, item in enumerate(deduped, start=1):
-        item["rank"] = idx
-
-    return deduped
-
-
-# ==========================================
-# 4. Googleスプレッドシート連携
-# ==========================================
-T = TypeVar("T")
-
-
-def retry_google_request(operation: str, request: Callable[[], T]) -> T:
-    delays = (2, 4)
-    for delay in delays:
-        try:
-            return request()
-        except APIError as exc:
-            if exc.response.status_code not in (408, 429, 500, 502, 503, 504):
-                raise
-        except SSLError:
-            raise
-        except (TransportError, Timeout, ConnectionError, ChunkedEncodingError) as exc:
-            if isinstance(exc.__cause__, SSLError):
-                raise
-
-        logger.warning("%sで一時的な通信エラーが発生したため、%s秒後に再試行します。", operation, delay)
-        time.sleep(delay)
-
-    return request()
-
-
-def get_or_create_worksheet(
-    spreadsheet: gspread.Spreadsheet, title: str, rows: int
-) -> gspread.Worksheet:
-    def find_or_create() -> gspread.Worksheet:
-        try:
-            return spreadsheet.worksheet(title)
-        except gspread.WorksheetNotFound:
-            pass
-
-        try:
-            return spreadsheet.add_worksheet(title=title, rows=rows, cols=15)
-        except APIError as exc:
-            if exc.response.status_code != 400:
-                raise
-            # 作成が遅れて完了した場合、同名のタブを取得する。
-            try:
-                return spreadsheet.worksheet(title)
-            except gspread.WorksheetNotFound:
-                raise exc from None
-
-    return retry_google_request(f"シート「{title}」の取得・作成", find_or_create)
-
-
-def replace_worksheet_values(
-    sheet_id: int, rows: Sequence[Sequence[str | int | float]]
-) -> dict[str, Any]:
-    # タブ全体を範囲に指定し、rows に含まれない古い値も同時に消去する。
-    return {
-        "updateCells": {
-            "range": {"sheetId": sheet_id},
-            "fields": "userEnteredValue",
-            "rows": [
-                {
-                    "values": [
-                        {
-                            "userEnteredValue": {
-                                "stringValue" if isinstance(value, str) else "numberValue": value
-                            }
-                        }
-                        if value != ""
-                        else {}
-                        for value in row
-                    ]
-                }
-                for row in rows
-            ],
-        }
-    }
-
-
-def sync_with_spreadsheet(today_str: str, raw_items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Raw履歴から前回データを取得し、名寄せ後にSummaryとRawタブを更新する"""
-    if not SPREADSHEET_ID:
-        raise ValueError("環境変数 SPREADSHEET_ID が設定されていません。")
-
-    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-    creds = Credentials.from_service_account_file(GOOGLE_CREDENTIALS_PATH, scopes=scopes)
-    client = gspread.authorize(creds)
-    client.set_timeout((5, 30))
-    sh = retry_google_request(
-        "スプレッドシートへの接続", lambda: client.open_by_key(SPREADSHEET_ID)
-    )
-    ws_raw = get_or_create_worksheet(sh, "Raw_History", rows=2000)
-    ws_summary = get_or_create_worksheet(sh, "Summary_Ranking", rows=200)
-
-    all_raw_rows = retry_google_request("履歴の読み込み", ws_raw.get_all_values)
-    raw_header = [
-        "取得日",
-        "ユニークID",
-        "物件名",
-        "販売価格(万円)",
-        "坪単価(万円)",
-        "平米単価(万円)",
-        "専有面積(㎡)",
-        "間取り",
-        "所在地",
-        "沿線・駅",
-        "徒歩(分)",
-        "築年月",
-        "掲載枠数",
-        "SUUMO URL",
-    ]
-
-    prev_prices: Dict[str, float] = {}
-    kept_history_rows: list[Sequence[str | int | float]] = [raw_header]
-
-    if len(all_raw_rows) > 1:
-        past_dates = sorted({r[0] for r in all_raw_rows[1:] if r[0] and r[0] < today_str})
-        latest_past_date = past_dates[-1] if past_dates else None
-
-        for r in all_raw_rows[1:]:
-            if not r or r[0] == today_str:
-                continue
-            kept_history_rows.append(r)
-            if latest_past_date and r[0] == latest_past_date:
-                uid = r[1]
-                try:
-                    price = float(r[3])
-                    if uid not in prev_prices or price < prev_prices[uid]:
-                        prev_prices[uid] = price
-                except ValueError:
-                    pass
-
-    ranked_items = deduplicate_and_rank(raw_items, prev_prices)
-
-    for item in ranked_items:
-        kept_history_rows.append(
-            [
-                today_str,
-                item["unique_id"],
-                item["name"],
-                item["price_man"],
-                item["tsubo_price"],
-                item["m2_price"],
-                item["area_m2"],
-                item["layout"],
-                item["address"],
-                item["station"],
-                item["walk_min"],
-                item["built_date"],
-                item["listing_count"],
-                item["url"],
-            ]
-        )
-    summary_header = [
-        "順位",
-        "ステータス",
-        "物件名",
-        "販売価格(万円)",
-        "前回比(万円)",
-        "坪単価(万円)",
-        "平米単価(万円)",
-        "専有面積(㎡)",
-        "間取り",
-        "最寄駅・徒歩",
-        "築年月",
-        "掲載枠数",
-        "SUUMO URL",
-        "更新日",
-    ]
-    summary_rows: list[Sequence[str | int | float]] = [summary_header]
-    for item in ranked_items:
-        diff_str = f"{item['price_diff']:+.1f}" if item["price_diff"] != 0 else "0"
-        summary_rows.append(
-            [
-                item["rank"],
-                item["status"],
-                item["name"],
-                item["price_man"],
-                diff_str,
-                item["tsubo_price"],
-                item["m2_price"],
-                item["area_m2"],
-                item["layout"],
-                item["station"],
-                item["built_date"],
-                item["listing_count"],
-                item["url"],
-                today_str,
-            ]
-        )
-    body = {
-        "requests": [
-            replace_worksheet_values(ws_raw.id, kept_history_rows),
-            replace_worksheet_values(ws_summary.id, summary_rows),
-        ]
-    }
-    retry_google_request("履歴とランキングの更新", lambda: sh.batch_update(body))
-
-    return {
-        "ranked_items": ranked_items,
-        "summary_url": f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit#gid={ws_summary.id}",
-        "raw_url": f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit#gid={ws_raw.id}",
-    }
-
-
-# ==========================================
-# 5. Slack通知処理
+# 3. Slack通知処理
 # ==========================================
 def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, Any]) -> None:
     """Slack Incoming Webhookで日次サマリーを送信"""
@@ -464,15 +251,38 @@ def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, An
 
 
 def main() -> None:
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    parser = argparse.ArgumentParser(description="SUUMOの日次履歴を更新する")
+    parser.add_argument("--date", type=date.fromisoformat, help="指定日の保存済みデータを再送する")
+    options = parser.parse_args()
+    today_str = (options.date or datetime.now(ZoneInfo("Asia/Tokyo")).date()).isoformat()
     try:
-        raw_items = fetch_all_properties(SUUMO_SEARCH_URL)
-        if not raw_items:
-            raise RuntimeError(
-                "SUUMOから物件が1件も取得できませんでした（URLまたはHTML構造を確認してください）。"
+        if not SPREADSHEET_ID or not re.fullmatch(r"[A-Za-z0-9_-]+", SPREADSHEET_ID):
+            raise ValueError("環境変数 SPREADSHEET_ID を確認してください。")
+
+        state_dir = SUUMO_DATA_DIR / SPREADSHEET_ID
+        snapshot_path = state_dir / "snapshots" / f"{today_str}.json"
+        with run_lock(state_dir):
+            if snapshot_path.exists():
+                snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                if snapshot["date"] != today_str or not isinstance(snapshot["items"], list):
+                    raise RuntimeError(f"保存済みデータの形式を確認してください ({today_str})。")
+                raw_items = snapshot["items"]
+            elif options.date:
+                raise RuntimeError(f"{today_str} の保存済みデータがありません。")
+            else:
+                raw_items = fetch_all_properties(SUUMO_SEARCH_URL)
+                if not raw_items:
+                    raise RuntimeError("SUUMOから物件が1件も取得できませんでした。")
+                write_json(snapshot_path, {"date": today_str, "items": raw_items})
+
+            result = sync_with_spreadsheet(
+                today_str, raw_items, SPREADSHEET_ID, GOOGLE_CREDENTIALS_PATH, state_dir / "pending.json"
             )
 
-        result = sync_with_spreadsheet(today_str, raw_items)
+        if result is None:
+            print(f"[{today_str}] 履歴は保存済みです。")
+            return
+
         send_slack_notification(today_str, len(raw_items), result)
         print(
             f"[{today_str}] 完了: 名寄せ前 {len(raw_items)}件 -> "
