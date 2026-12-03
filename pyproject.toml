@@ -10,6 +10,7 @@ dependencies = [
     "gspread>=6.1.4",
     "httpx>=0.27.2",
     "python-dotenv>=1.0.1",
+    "requests",
 ]
 
 [project.scripts]
