@@ -13,6 +13,7 @@ build/
 service_account.json
 *.json
 !pyproject.json
+.suumo-data/
 
 # Logs & OS
 *.log
