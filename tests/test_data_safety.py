@@ -1,6 +1,8 @@
 import json
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -74,6 +76,154 @@ class CrawlTests(unittest.TestCase):
         self.assertNotIn("Chrome/", user_agent)
         self.assertEqual(captured_headers[0]["Accept-Language"], "ja-JP,ja;q=0.9")
 
+    def crawl_responses(self, responses: list[httpx.Response]):
+        """順番にレスポンスを返すモックで fetch_all_properties を実行する"""
+        iterator = iter(responses)
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return next(iterator)
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as sleep_mock,
+            patch.object(main.random, "uniform", return_value=0.5) as uniform_mock,
+        ):
+            results = main.fetch_all_properties("https://example.invalid/search?area=sendai")
+        return results, requests, sleep_mock, uniform_mock
+
+    def test_retries_on_503_and_succeeds(self):
+        responses = [
+            httpx.Response(503),
+            httpx.Response(503),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        with self.assertLogs(main.logger, level="WARNING") as logs:
+            results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5, 10.5])
+        self.assertIn("status=503", logs.output[0])
+        self.assertIn("リトライ=1/3回目", logs.output[0])
+        self.assertIn("待機=5.50秒", logs.output[0])
+        self.assertIn("リトライ=2/3回目", logs.output[1])
+        self.assertIn("待機=10.50秒", logs.output[1])
+
+    def test_retries_on_502_and_504(self):
+        responses = [
+            httpx.Response(502),
+            httpx.Response(504),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5, 10.5])
+
+    def test_fails_after_max_retries_on_consecutive_503(self):
+        responses = [httpx.Response(503) for _ in range(4)]
+        iterator = iter(responses)
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return next(iterator)
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as sleep_mock,
+            patch.object(main.random, "uniform", return_value=0.5),
+            self.assertLogs(main.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(httpx.HTTPStatusError) as ctx:
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+        self.assertEqual(ctx.exception.response.status_code, 503)
+        self.assertEqual(len(requests), 4)  # 初回 + リトライ3回
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5, 10.5, 20.5])
+        self.assertTrue(any("リトライ上限に到達" in line for line in logs.output))
+
+    def test_respects_retry_after_seconds_on_429(self):
+        responses = [
+            httpx.Response(429, headers={"Retry-After": "12"}),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        results, requests, sleep_mock, uniform_mock = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [12.0])
+        uniform_mock.assert_not_called()
+
+    def test_respects_retry_after_http_date_on_429(self):
+        # 1. parse_retry_after 単体で日時差分を厳密検証
+        fixed_now = datetime(2026, 12, 7, 0, 0, 0, tzinfo=timezone.utc)
+        header_value = format_datetime(fixed_now + timedelta(seconds=18), usegmt=True)
+        self.assertEqual(main.parse_retry_after(header_value, now=fixed_now), 18.0)
+
+        # 2. 429 レスポンス経由でリトライ成功することを検証
+        future_header = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=15), usegmt=True
+        )
+        responses = [
+            httpx.Response(429, headers={"Retry-After": future_header}),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        results, requests, sleep_mock, uniform_mock = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 2)
+        waited = sleep_mock.call_args_list[0].args[0]
+        self.assertGreater(waited, 0.0)
+        self.assertLessEqual(waited, 16.0)
+        uniform_mock.assert_not_called()
+
+    def test_aborts_immediately_when_retry_after_exceeds_limit(self):
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "3600"})
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as sleep_mock,
+            self.assertLogs(main.logger, level="ERROR") as logs,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Retry-After"):
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+        self.assertEqual(len(requests), 1)
+        sleep_mock.assert_not_called()
+        self.assertIn("Retry-After=3600.0秒", logs.output[0])
+
+    def test_does_not_retry_non_retryable_status_codes(self):
+        for status_code in (400, 403, 404, 500):
+            with self.subTest(status_code=status_code):
+                requests: list[httpx.Request] = []
+
+                def respond(request: httpx.Request, code: int = status_code) -> httpx.Response:
+                    requests.append(request)
+                    return httpx.Response(code)
+
+                client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+                with (
+                    patch.object(main.httpx, "Client", return_value=client),
+                    patch.object(main.time, "sleep") as sleep_mock,
+                ):
+                    with self.assertRaises(httpx.HTTPStatusError) as ctx:
+                        main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+                self.assertEqual(ctx.exception.response.status_code, status_code)
+                self.assertEqual(len(requests), 1)
+                sleep_mock.assert_not_called()
+
 class StateTests(unittest.TestCase):
     def test_google_failure_preserves_snapshot_for_the_next_run(self):
         with (
@@ -107,6 +257,27 @@ class StateTests(unittest.TestCase):
             patch.object(sys, "argv", ["suumo-tracker"]),
         ):
             with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                main.main()
+            sync.assert_not_called()
+            self.assertEqual(list(Path(directory).rglob("*.json")), [])
+
+    def test_exhausted_503_retries_never_saves_snapshot_or_syncs(self):
+        responses = [httpx.Response(503) for _ in range(4)]
+        iterator = iter(responses)
+        client = httpx.Client(transport=httpx.MockTransport(lambda _req: next(iterator)))
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(main, "SUUMO_DATA_DIR", Path(directory)),
+            patch.object(main, "SPREADSHEET_ID", "test-id"),
+            patch.object(main, "SUUMO_SEARCH_URL", "https://example.invalid/search?area=sendai"),
+            patch.object(main, "SLACK_WEBHOOK_URL", ""),
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep"),
+            patch.object(main, "sync_with_spreadsheet") as sync,
+            patch.object(sys, "argv", ["suumo-tracker"]),
+        ):
+            with self.assertRaises(httpx.HTTPStatusError):
                 main.main()
             sync.assert_not_called()
             self.assertEqual(list(Path(directory).rglob("*.json")), [])
