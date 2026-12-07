@@ -362,6 +362,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description="SUUMOの日次履歴を更新する")
     parser.add_argument("--date", type=date.fromisoformat, help="指定日の保存済みデータを再送する")
     options = parser.parse_args()
