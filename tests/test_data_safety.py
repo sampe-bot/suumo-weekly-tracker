@@ -203,6 +203,34 @@ class CrawlTests(unittest.TestCase):
         sleep_mock.assert_not_called()
         self.assertIn("Retry-After=3600.0秒", logs.output[0])
 
+    def test_parse_retry_after_handles_edge_cases(self):
+        fixed_now = datetime(2026, 12, 7, 0, 5, 0, tzinfo=timezone.utc)
+        past_header = format_datetime(fixed_now - timedelta(seconds=30), usegmt=True)
+        future_header = format_datetime(fixed_now + timedelta(seconds=25), usegmt=True)
+
+        self.assertIsNone(main.parse_retry_after(None, now=fixed_now))
+        self.assertIsNone(main.parse_retry_after("", now=fixed_now))
+        self.assertIsNone(main.parse_retry_after("   ", now=fixed_now))
+        self.assertEqual(main.parse_retry_after(" 12.5 ", now=fixed_now), 12.5)
+        self.assertEqual(main.parse_retry_after("-5", now=fixed_now), 0.0)
+        self.assertIsNone(main.parse_retry_after("inf", now=fixed_now))
+        self.assertIsNone(main.parse_retry_after("nan", now=fixed_now))
+        self.assertEqual(main.parse_retry_after(future_header, now=fixed_now), 25.0)
+        self.assertEqual(main.parse_retry_after(past_header, now=fixed_now), 0.0)
+        self.assertIsNone(main.parse_retry_after("not-a-valid-header", now=fixed_now))
+
+    def test_falls_back_to_backoff_when_retry_after_is_invalid(self):
+        responses = [
+            httpx.Response(429, headers={"Retry-After": "invalid"}),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        results, requests, sleep_mock, uniform_mock = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5])
+        uniform_mock.assert_called_once()
+
     def test_does_not_retry_non_retryable_status_codes(self):
         for status_code in (400, 403, 404, 500):
             with self.subTest(status_code=status_code):

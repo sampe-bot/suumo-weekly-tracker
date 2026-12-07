@@ -1,13 +1,14 @@
 import argparse
 import json
 import logging
+import math
 import os
 import random
 import re
 import time
 import unicodedata
-from email.utils import parsedate_to_datetime
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, List
@@ -91,30 +92,39 @@ def parse_walk_minutes(station_str: str) -> int:
     m = re.search(r"歩\s*(\d+)\s*分", s)
     return int(m.group(1)) if m else 999
 
+
 def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
     """Retry-After ヘッダー（秒数または HTTP-date）を待機秒数へ変換する"""
-    if not value:
+    # 1. 未指定・空文字は即終了
+    if not value or not (text := value.strip()):
         return None
 
-    text = value.strip()
-    if not text:
-        return None
-
-    # 1. 秒数形式（例: "30"）
+    # 2. 秒数形式（例: "30"）
     try:
-        return max(0.0, float(text))
+        seconds = float(text)
     except ValueError:
         pass
+    else:
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, seconds)
 
-    # 2. HTTP-date 形式（例: "Mon, 07 Dec 2026 00:05:00 GMT"）
+    # 3. 数値でなければHTTP-date 形式（例: "Mon, 07 Dec 2026 00:05:00 GMT"）で解釈を試みる
     try:
         retry_at = parsedate_to_datetime(text)
     except (TypeError, ValueError, IndexError):
         return None
+    if retry_at is None:
+        return None
 
+    # 4. naive datetime 対策（tzinfo がなければ UTC とみなす）
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=timezone.utc)
     current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    # 5. 差分秒数を返す。過去日時は0.0
     return max(0.0, (retry_at - current).total_seconds())
 
 
