@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 from datetime import date, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, List
 from zoneinfo import ZoneInfo
@@ -24,11 +25,17 @@ GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "service_account.
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
 SUUMO_DATA_DIR = Path(os.getenv("SUUMO_DATA_DIR") or ".suumo-data")
 
+try:
+    PACKAGE_VERSION = version("suumo-weekly-tracker")
+except PackageNotFoundError:
+    PACKAGE_VERSION = "0.1.0"
+
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-    )
+        f"suumo-weekly-tracker/{PACKAGE_VERSION} "
+        "(+https://github.com/sampe-bot/suumo-weekly-tracker)"
+    ),
+    "Accept-Language": "ja-JP,ja;q=0.9",
 }
 
 

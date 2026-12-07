@@ -50,6 +50,29 @@ class CrawlTests(unittest.TestCase):
             with self.subTest(pages=len(pages)), self.assertRaises(RuntimeError):
                 self.crawl(pages)
 
+    def test_sends_explicit_user_agent_and_accept_language(self):
+        captured_headers: list[httpx.Headers] = []
+        real_client = httpx.Client
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            captured_headers.append(request.headers)
+            return httpx.Response(200, text=search_page(1, "/one"))
+
+        def build_client(*args, **kwargs) -> httpx.Client:
+            return real_client(*args, transport=httpx.MockTransport(respond), **kwargs)
+
+        with (
+            patch.object(main.httpx, "Client", side_effect=build_client),
+            patch.object(main.time, "sleep"),
+        ):
+            main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+        self.assertEqual(len(captured_headers), 1)
+        user_agent = captured_headers[0]["User-Agent"]
+        self.assertTrue(user_agent.startswith("suumo-weekly-tracker/"))
+        self.assertNotIn("Mozilla/", user_agent)
+        self.assertNotIn("Chrome/", user_agent)
+        self.assertEqual(captured_headers[0]["Accept-Language"], "ja-JP,ja;q=0.9")
 
 class StateTests(unittest.TestCase):
     def test_google_failure_preserves_snapshot_for_the_next_run(self):
