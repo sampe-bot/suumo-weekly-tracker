@@ -76,14 +76,17 @@ class CrawlTests(unittest.TestCase):
         self.assertNotIn("Chrome/", user_agent)
         self.assertEqual(captured_headers[0]["Accept-Language"], "ja-JP,ja;q=0.9")
 
-    def crawl_responses(self, responses: list[httpx.Response]):
-        """順番にレスポンスを返すモックで fetch_all_properties を実行する"""
+    def crawl_responses(self, responses: list[httpx.Response | httpx.ReadTimeout]):
+        """レスポンスまたは読み取りタイムアウトを順番に返すモックで取得する"""
         iterator = iter(responses)
         requests: list[httpx.Request] = []
 
         def respond(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return next(iterator)
+            response = next(iterator)
+            if isinstance(response, httpx.ReadTimeout):
+                raise response
+            return response
 
         client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
         with (
@@ -93,6 +96,21 @@ class CrawlTests(unittest.TestCase):
         ):
             results = main.fetch_all_properties("https://example.invalid/search?area=sendai")
         return results, requests, sleep_mock, uniform_mock
+
+    def test_retries_same_page_after_read_timeout(self):
+        responses = [
+            httpx.Response(200, text=search_page(2, "/one", next_page=True)),
+            httpx.ReadTimeout("The read operation timed out"),
+            httpx.Response(200, text=search_page(2, "/two")),
+        ]
+        with self.assertLogs(main.logger, level="WARNING") as logs:
+            results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual([request.url.params["page"] for request in requests], ["1", "2", "2"])
+        self.assertEqual(requests[1].url, requests[2].url)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [2.5, 5.5])
+        self.assertIn("2ページ目, 試行=1/4回目, ReadTimeout", logs.output[0])
 
     def test_retries_on_503_and_succeeds(self):
         responses = [
@@ -252,6 +270,7 @@ class CrawlTests(unittest.TestCase):
                 self.assertEqual(len(requests), 1)
                 sleep_mock.assert_not_called()
 
+
 class StateTests(unittest.TestCase):
     def test_google_failure_preserves_snapshot_for_the_next_run(self):
         with (
@@ -263,8 +282,9 @@ class StateTests(unittest.TestCase):
             patch.object(main, "sync_with_spreadsheet", side_effect=ReadTimeout) as sync,
             patch.object(sys, "argv", ["suumo-tracker"]),
         ):
-            with self.assertRaises(ReadTimeout):
+            with self.assertRaises(ReadTimeout), self.assertLogs(main.logger, level="ERROR") as logs:
                 main.main()
+            self.assertIn("失敗工程: Google Sheets同期 / 例外型: ReadTimeout", logs.output[0])
             snapshot = next(Path(directory).glob("test-id/snapshots/*.json"))
             self.assertEqual(json.loads(snapshot.read_text())["items"], [{"unique_id": "test"}])
             sync.side_effect = None
@@ -309,6 +329,81 @@ class StateTests(unittest.TestCase):
                 main.main()
             sync.assert_not_called()
             self.assertEqual(list(Path(directory).rglob("*.json")), [])
+
+    def test_exhausted_read_timeouts_notify_without_saving_or_syncing_partial_data(self):
+        pages: list[str] = []
+        notifications: list[str] = []
+        sensitive_detail = "test-credential-in-timeout-message"
+
+        def crawl(request: httpx.Request) -> httpx.Response:
+            page = request.url.params["page"]
+            pages.append(page)
+            if page == "1":
+                return httpx.Response(200, text=search_page(2, "/one", next_page=True))
+            raise httpx.ReadTimeout(sensitive_detail, request=request)
+
+        def notify(request: httpx.Request) -> httpx.Response:
+            notifications.append(json.loads(request.content)["text"])
+            return httpx.Response(200)
+
+        crawl_client = httpx.Client(transport=httpx.MockTransport(crawl))
+        slack_client = httpx.Client(transport=httpx.MockTransport(notify))
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(main, "SUUMO_DATA_DIR", Path(directory)),
+            patch.object(main, "SPREADSHEET_ID", "test-id"),
+            patch.object(main, "SUUMO_SEARCH_URL", "https://example.invalid/search?area=sendai"),
+            patch.object(main, "SLACK_WEBHOOK_URL", "https://example.invalid/slack-test-webhook"),
+            patch.object(main.httpx, "Client", side_effect=[crawl_client, slack_client]),
+            patch.object(main.time, "sleep") as sleep_mock,
+            patch.object(main.random, "uniform", return_value=0.5),
+            patch.object(main, "sync_with_spreadsheet") as sync,
+            patch.object(sys, "argv", ["suumo-tracker"]),
+            self.assertLogs(main.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(httpx.ReadTimeout):
+                main.main()
+            sync.assert_not_called()
+            self.assertEqual(list(Path(directory).rglob("*.json")), [])
+
+        self.assertEqual(pages, ["1", "2", "2", "2", "2"])
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [2.5, 5.5, 10.5, 20.5])
+        for attempt, log in enumerate(logs.output[:4], start=1):
+            self.assertIn(f"2ページ目, 試行={attempt}/4回目, ReadTimeout", log)
+        self.assertIn("リトライ上限に到達", logs.output[3])
+        self.assertEqual(len(notifications), 1)
+        self.assertIn("失敗工程: SUUMO取得\n例外型: ReadTimeout", notifications[0])
+        self.assertNotIn(sensitive_detail, notifications[0])
+        self.assertNotIn(sensitive_detail, "\n".join(logs.output))
+
+    def test_cli_reports_slack_failure_without_exposing_the_webhook_url(self):
+        webhook_url = "https://example.invalid/slack-test-webhook"
+        notifications: list[str] = []
+        result = {"ranked_items": [], "summary_url": "summary", "raw_url": "raw"}
+
+        def notify(request: httpx.Request) -> httpx.Response:
+            notifications.append(json.loads(request.content)["text"])
+            return httpx.Response(403)
+
+        transport = httpx.MockTransport(notify)
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(main, "SUUMO_DATA_DIR", Path(directory)),
+            patch.object(main, "SPREADSHEET_ID", "test-id"),
+            patch.object(main, "SLACK_WEBHOOK_URL", webhook_url),
+            patch.object(main, "fetch_all_properties", return_value=[{"unique_id": "test"}]),
+            patch.object(main, "sync_with_spreadsheet", return_value=result),
+            patch.object(main.httpx, "HTTPTransport", return_value=transport),
+            patch.object(sys, "argv", ["suumo-tracker"]),
+            self.assertLogs(main.logger, level="ERROR") as logs,
+        ):
+            self.assertEqual(main.cli(), 1)
+
+        self.assertEqual(len(notifications), 2)
+        self.assertIn("失敗工程: Slackサマリー送信\n例外型: HTTPStatusError", notifications[1])
+        self.assertIn("Slackエラー通知の送信に失敗しました (HTTPStatusError)", logs.output[1])
+        self.assertNotIn(webhook_url, notifications[1])
+        self.assertNotIn(webhook_url, "\n".join(logs.output))
 
     def test_second_writer_cannot_acquire_the_lock(self):
         with TemporaryDirectory() as directory, run_lock(Path(directory)):

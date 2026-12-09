@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-suumo-tracker = "suumo_weekly_tracker.main:main"
+suumo-tracker = "suumo_weekly_tracker.main:cli"
 
 [build-system]
 requires = ["hatchling"]

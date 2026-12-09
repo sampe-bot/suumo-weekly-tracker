@@ -137,45 +137,62 @@ def compute_retry_wait(base_delay: float, retry_after: float | None) -> float:
 
 
 def get_with_retry(client: httpx.Client, url: httpx.URL, *, page: int) -> httpx.Response:
-    """一時的な HTTP エラーに対して指数バックオフ + Jitter でリトライする"""
+    """読み取りタイムアウトと一時的な HTTP エラーをリトライする"""
     max_retries = len(RETRY_BACKOFF_SECONDS)
+    max_attempts = max_retries + 1
 
-    for attempt in range(max_retries + 1):
-        resp = client.get(url)
-        if resp.status_code not in RETRYABLE_STATUS_CODES:
-            resp.raise_for_status()
-            return resp
+    for attempt in range(1, max_attempts + 1):
+        timeout = None
+        try:
+            resp = client.get(url)
+        except httpx.ReadTimeout as exc:
+            timeout = exc
+            reason = "ReadTimeout"
+            retry_after = None
+        else:
+            if resp.status_code not in RETRYABLE_STATUS_CODES:
+                resp.raise_for_status()
+                return resp
 
-        retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-        if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+            reason = f"status={resp.status_code}"
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+            if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+                logger.error(
+                    "SUUMO取得が制限されています (%dページ目, 試行=%d/%d回目, %s, "
+                    "Retry-After=%.1f秒 > 上限%.1f秒)。処理を中止します。",
+                    page,
+                    attempt,
+                    max_attempts,
+                    reason,
+                    retry_after,
+                    MAX_RETRY_AFTER_SECONDS,
+                )
+                raise RuntimeError(
+                    f"SUUMOのRetry-Afterが長時間({retry_after:.1f}秒)のため取得を中止しました "
+                    f"({reason}, {page}ページ目)。"
+                )
+
+        if attempt == max_attempts:
             logger.error(
-                "SUUMO取得が制限されています (%dページ目, status=%d, Retry-After=%.1f秒 > 上限%.1f秒)。処理を中止します。",
+                "SUUMO取得のリトライ上限に到達しました (%dページ目, 試行=%d/%d回目, %s)。",
                 page,
-                resp.status_code,
-                retry_after,
-                MAX_RETRY_AFTER_SECONDS,
+                attempt,
+                max_attempts,
+                reason,
             )
-            raise RuntimeError(
-                f"SUUMOのRetry-Afterが長時間({retry_after:.1f}秒)のため取得を中止しました "
-                f"(status={resp.status_code}, {page}ページ目)。"
-            )
-
-        if attempt >= max_retries:
-            logger.error(
-                "SUUMO取得のリトライ上限に到達しました (%dページ目, status=%d, リトライ=%d/%d回)。",
-                page,
-                resp.status_code,
-                max_retries,
-                max_retries,
-            )
+            if timeout is not None:
+                raise timeout
             resp.raise_for_status()
 
-        wait_seconds = compute_retry_wait(RETRY_BACKOFF_SECONDS[attempt], retry_after)
+        wait_seconds = compute_retry_wait(RETRY_BACKOFF_SECONDS[attempt - 1], retry_after)
         logger.warning(
-            "SUUMO取得で一時エラーが発生しました (%dページ目, status=%d, リトライ=%d/%d回目, 待機=%.2f秒)。",
+            "SUUMO取得で一時エラーが発生しました (%dページ目, 試行=%d/%d回目, %s, "
+            "リトライ=%d/%d回目, 待機=%.2f秒)。",
             page,
-            resp.status_code,
-            attempt + 1,
+            attempt,
+            max_attempts,
+            reason,
+            attempt,
             max_retries,
             wait_seconds,
         )
@@ -300,6 +317,12 @@ def fetch_all_properties(base_url: str) -> List[Dict[str, Any]]:
 # ==========================================
 # 3. Slack通知処理
 # ==========================================
+def post_slack_message(webhook_url: str, text: str) -> None:
+    transport = httpx.HTTPTransport(local_address="0.0.0.0")
+    with httpx.Client(transport=transport, timeout=30.0) as client:
+        client.post(webhook_url, json={"text": text}).raise_for_status()
+
+
 def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, Any]) -> None:
     """Slack Incoming Webhookで日次サマリーを送信"""
     if not SLACK_WEBHOOK_URL:
@@ -351,10 +374,7 @@ def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, An
         f"🗂️ <{result['raw_url']}|*Raw履歴シートを開く*>"
     )
 
-    payload = {"text": "\n".join(lines)}
-    transport = httpx.HTTPTransport(local_address="0.0.0.0")
-    with httpx.Client(transport=transport, timeout=30.0) as client:
-        client.post(SLACK_WEBHOOK_URL, json=payload).raise_for_status()
+    post_slack_message(SLACK_WEBHOOK_URL, "\n".join(lines))
 
 
 def main() -> None:
@@ -367,13 +387,16 @@ def main() -> None:
     parser.add_argument("--date", type=date.fromisoformat, help="指定日の保存済みデータを再送する")
     options = parser.parse_args()
     today_str = (options.date or datetime.now(ZoneInfo("Asia/Tokyo")).date()).isoformat()
+    stage = "設定の確認"
     try:
         if not SPREADSHEET_ID or not re.fullmatch(r"[A-Za-z0-9_-]+", SPREADSHEET_ID):
             raise ValueError("環境変数 SPREADSHEET_ID を確認してください。")
 
         state_dir = SUUMO_DATA_DIR / SPREADSHEET_ID
         snapshot_path = state_dir / "snapshots" / f"{today_str}.json"
+        stage = "実行ロックの取得"
         with run_lock(state_dir):
+            stage = "保存済みスナップショットの読み込み"
             if snapshot_path.exists():
                 snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
                 if snapshot["date"] != today_str or not isinstance(snapshot["items"], list):
@@ -382,11 +405,14 @@ def main() -> None:
             elif options.date:
                 raise RuntimeError(f"{today_str} の保存済みデータがありません。")
             else:
+                stage = "SUUMO取得"
                 raw_items = fetch_all_properties(SUUMO_SEARCH_URL)
                 if not raw_items:
                     raise RuntimeError("SUUMOから物件が1件も取得できませんでした。")
+                stage = "スナップショット保存"
                 write_json(snapshot_path, {"date": today_str, "items": raw_items})
 
+            stage = "Google Sheets同期"
             result = sync_with_spreadsheet(
                 today_str, raw_items, SPREADSHEET_ID, GOOGLE_CREDENTIALS_PATH, state_dir / "pending.json"
             )
@@ -395,27 +421,36 @@ def main() -> None:
             print(f"[{today_str}] 履歴は保存済みです。")
             return
 
+        stage = "Slackサマリー送信"
         send_slack_notification(today_str, len(raw_items), result)
         print(
             f"[{today_str}] 完了: 名寄せ前 {len(raw_items)}件 -> "
             f"名寄せ後 {len(result['ranked_items'])}件"
         )
 
-    except Exception as e:
+    except Exception as exc:
+        # 外部ライブラリの例外メッセージには URL や認証情報が含まれることがある。
+        error_detail = f"失敗工程: {stage}\n例外型: {type(exc).__name__}"
+        logger.error("[%s] %s", today_str, error_detail.replace("\n", " / "))
         if SLACK_WEBHOOK_URL:
             try:
-                transport = httpx.HTTPTransport(local_address="0.0.0.0")
-                with httpx.Client(transport=transport, timeout=30.0) as client:
-                    client.post(
-                        SLACK_WEBHOOK_URL,
-                        json={
-                            "text": f"⚠️ *SUUMO日次クローラー エラー発生 ({today_str})*\n```{e}```"
-                        },
-                    )
-            except Exception:
-                pass
+                post_slack_message(
+                    SLACK_WEBHOOK_URL,
+                    f"⚠️ *SUUMO日次クローラー エラー発生 ({today_str})*\n{error_detail}",
+                )
+            except Exception as notification_error:
+                logger.error("Slackエラー通知の送信に失敗しました (%s)。", type(notification_error).__name__)
         raise
 
 
+def cli() -> int:
+    try:
+        main()
+    except Exception:
+        # main() が記録済みの失敗は終了コードで伝え、例外メッセージを標準エラーに出さない。
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(cli())
