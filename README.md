@@ -52,7 +52,7 @@ uv run suumo-tracker
 
 タブの1行目には既定のヘッダーを使います。メモや数式は別タブかO列以降に配置してください。自動更新はA〜N列の履歴追記先とランキングの管理行に限られます。
 
-Slackを設定すると、履歴を新たに追記した際に新着・値下げ各最大5件と坪単価の上位5件を通知します。レポートの検索条件表記はテンプレートの条件（80㎡以上・徒歩10分以内・築15年以内）に固定されています。
+Slackを設定すると、履歴を新たに追記した際に新着・値下げ・値上げ各最大5件と坪単価の上位5件を通知します。レポートの検索条件表記はテンプレートの条件（80㎡以上・徒歩10分以内・築15年以内）に固定されています。
 
 ## 履歴の保存と再送
 
@@ -94,6 +94,7 @@ launchctl load ~/Library/LaunchAgents/com.user.suumo-tracker.plist
 | `src/suumo_weekly_tracker/sheets.py` | Google Sheetsへの同期と再試行 |
 | `src/suumo_weekly_tracker/state.py` | ローカル保存と同時実行の防止 |
 | `tests/test_data_safety.py` | 取得の完全性、ローカル保存、シート更新のテスト |
+| `tests/test_slack_notification.py` | Slack日次レポート通知のテスト |
 | `templates/com.user.suumo-tracker.plist.example` | macOSの日次実行用テンプレート |
 
 ## テスト

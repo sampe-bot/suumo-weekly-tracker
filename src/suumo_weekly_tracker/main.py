@@ -332,6 +332,7 @@ def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, An
     items = result["ranked_items"]
     new_items = [x for x in items if x["status"] == "🆕 新着"]
     down_items = [x for x in items if x["status"] == "📉 値下げ"]
+    up_items = [x for x in items if x["status"] == "📈 値上げ"]
     top5_items = items[:5]
 
     lines = [
@@ -359,6 +360,19 @@ def send_slack_notification(today_str: str, total_raw: int, result: Dict[str, An
                 f"• <{x['url']}|{x['name']}>：{old_p:,.0f}万円 → *{x['price_man']:,.0f}万円* "
                 f"(*{x['price_diff']:+.0f}万* / 坪 {x['tsubo_price']}万)"
             )
+    else:
+        lines.append("• なし")
+
+    lines.append(f"\n*📈 前回更新からの値上げ物件 ({len(up_items)}件)*")
+    if up_items:
+        for x in up_items[:5]:
+            old_p = x["price_man"] - x["price_diff"]
+            lines.append(
+                f"• <{x['url']}|{x['name']}>：{old_p:,.0f}万円 → *{x['price_man']:,.0f}万円* "
+                f"(*{x['price_diff']:+.0f}万* / 坪 {x['tsubo_price']}万)"
+            )
+        if len(up_items) > 5:
+            lines.append(f"  _他 {len(up_items) - 5}件はシート参照_")
     else:
         lines.append("• なし")
 
