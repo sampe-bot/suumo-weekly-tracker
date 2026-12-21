@@ -1,4 +1,5 @@
 import json
+import ssl
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -76,15 +77,15 @@ class CrawlTests(unittest.TestCase):
         self.assertNotIn("Chrome/", user_agent)
         self.assertEqual(captured_headers[0]["Accept-Language"], "ja-JP,ja;q=0.9")
 
-    def crawl_responses(self, responses: list[httpx.Response | httpx.ReadTimeout]):
-        """レスポンスまたは読み取りタイムアウトを順番に返すモックで取得する"""
+    def crawl_responses(self, responses: list[httpx.Response | Exception]):
+        """レスポンスまたは通信例外を順番に返すモックで取得する"""
         iterator = iter(responses)
         requests: list[httpx.Request] = []
 
         def respond(request: httpx.Request) -> httpx.Response:
             requests.append(request)
             response = next(iterator)
-            if isinstance(response, httpx.ReadTimeout):
+            if isinstance(response, Exception):
                 raise response
             return response
 
@@ -270,6 +271,156 @@ class CrawlTests(unittest.TestCase):
                 self.assertEqual(len(requests), 1)
                 sleep_mock.assert_not_called()
 
+    def test_retries_same_page_after_remote_protocol_error(self):
+        responses = [
+            httpx.Response(200, text=search_page(2, "/one", next_page=True)),
+            httpx.RemoteProtocolError("Server disconnected without sending a response."),
+            httpx.Response(200, text=search_page(2, "/two")),
+        ]
+        with self.assertLogs(main.logger, level="WARNING") as logs:
+            results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual([request.url.params["page"] for request in requests], ["1", "2", "2"])
+        self.assertEqual(requests[1].url, requests[2].url)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [2.5, 5.5])
+        self.assertIn("2ページ目, 試行=1/4回目, RemoteProtocolError", logs.output[0])
+        self.assertIn("待機=5.50秒", logs.output[0])
+
+    def test_fails_after_max_retries_on_consecutive_remote_protocol_errors(self):
+        errors = [httpx.RemoteProtocolError(f"disconnect #{i}") for i in range(1, 5)]
+        iterator = iter(errors)
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            raise next(iterator)
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as sleep_mock,
+            patch.object(main.random, "uniform", return_value=0.5),
+            self.assertLogs(main.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(httpx.RemoteProtocolError) as ctx:
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+        self.assertIs(ctx.exception, errors[-1])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5, 10.5, 20.5])
+        self.assertTrue(any("リトライ上限に到達" in line and "RemoteProtocolError" in line for line in logs.output))
+
+    def test_retries_transient_network_and_timeout_errors(self):
+        error_classes = (
+            httpx.ConnectTimeout,
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.WriteError,
+        )
+        for error_cls in error_classes:
+            with self.subTest(error_type=error_cls.__name__):
+                responses = [
+                    error_cls("transient network error"),
+                    httpx.Response(200, text=search_page(1, "/one")),
+                ]
+                with self.assertLogs(main.logger, level="WARNING") as logs:
+                    results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+                self.assertEqual(len(results), 1)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5])
+                self.assertIn(f"1ページ目, 試行=1/4回目, {error_cls.__name__}", logs.output[0])
+
+    def test_mixed_http_503_and_remote_protocol_error_share_attempt_limit(self):
+        responses = [
+            httpx.Response(503),
+            httpx.RemoteProtocolError("Server disconnected"),
+            httpx.Response(200, text=search_page(1, "/one")),
+        ]
+        with self.assertLogs(main.logger, level="WARNING") as logs:
+            results, requests, sleep_mock, _ = self.crawl_responses(responses)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [5.5, 10.5])
+        self.assertIn("試行=1/4回目, status=503", logs.output[0])
+        self.assertIn("試行=2/4回目, RemoteProtocolError", logs.output[1])
+
+        # 混在して上限(4試行)に達した場合は停止する
+        exhausted = [
+            httpx.Response(503),
+            httpx.RemoteProtocolError("disconnect 1"),
+            httpx.Response(503),
+            httpx.RemoteProtocolError("disconnect 2"),
+        ]
+        iterator = iter(exhausted)
+        exhausted_requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            exhausted_requests.append(request)
+            item = next(iterator)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as exhausted_sleep,
+            patch.object(main.random, "uniform", return_value=0.5),
+            self.assertLogs(main.logger, level="WARNING"),
+        ):
+            with self.assertRaises(httpx.RemoteProtocolError) as ctx:
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+
+        self.assertIs(ctx.exception, exhausted[-1])
+        self.assertEqual(len(exhausted_requests), 4)
+        self.assertEqual([call.args[0] for call in exhausted_sleep.call_args_list], [5.5, 10.5, 20.5])
+
+    def test_does_not_retry_local_protocol_invalid_url_or_tls_cert_error(self):
+        # LocalProtocolError
+        local_requests: list[httpx.Request] = []
+
+        def raise_local(request: httpx.Request) -> httpx.Response:
+            local_requests.append(request)
+            raise httpx.LocalProtocolError("invalid local request")
+
+        client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(raise_local))
+        with (
+            patch.object(main.httpx, "Client", return_value=client),
+            patch.object(main.time, "sleep") as sleep_mock,
+        ):
+            with self.assertRaises(httpx.LocalProtocolError):
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+        self.assertEqual(len(local_requests), 1)
+        sleep_mock.assert_not_called()
+
+        # 恒久的なTLS証明書検証エラーを原因とする ConnectError
+        tls_requests: list[httpx.Request] = []
+
+        def raise_tls(request: httpx.Request) -> httpx.Response:
+            tls_requests.append(request)
+            err = httpx.ConnectError("certificate verify failed")
+            err.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed")
+            raise err
+
+        tls_client = httpx.Client(headers=main.HEADERS, transport=httpx.MockTransport(raise_tls))
+        with (
+            patch.object(main.httpx, "Client", return_value=tls_client),
+            patch.object(main.time, "sleep") as tls_sleep,
+        ):
+            with self.assertRaises(httpx.ConnectError):
+                main.fetch_all_properties("https://example.invalid/search?area=sendai")
+        self.assertEqual(len(tls_requests), 1)
+        tls_sleep.assert_not_called()
+
+        # 不正URL
+        with patch.object(main.time, "sleep") as invalid_url_sleep:
+            with self.assertRaises(httpx.InvalidURL):
+                main.fetch_all_properties("http://[::1")
+        invalid_url_sleep.assert_not_called()
+
 
 class StateTests(unittest.TestCase):
     def test_google_failure_preserves_snapshot_for_the_next_run(self):
@@ -375,6 +526,55 @@ class StateTests(unittest.TestCase):
         self.assertIn("失敗工程: SUUMO取得\n例外型: ReadTimeout", notifications[0])
         self.assertNotIn(sensitive_detail, notifications[0])
         self.assertNotIn(sensitive_detail, "\n".join(logs.output))
+
+    def test_exhausted_remote_protocol_errors_notify_without_saving_or_syncing_partial_data(self):
+        pages: list[str] = []
+        notifications: list[str] = []
+        sensitive_detail = "test-secret-in-remote-protocol-error"
+        webhook_url = "https://example.invalid/slack-secret-webhook"
+
+        def crawl(request: httpx.Request) -> httpx.Response:
+            page = request.url.params["page"]
+            pages.append(page)
+            if page == "1":
+                return httpx.Response(200, text=search_page(2, "/one", next_page=True))
+            raise httpx.RemoteProtocolError(sensitive_detail, request=request)
+
+        def notify(request: httpx.Request) -> httpx.Response:
+            notifications.append(json.loads(request.content)["text"])
+            return httpx.Response(200)
+
+        crawl_client = httpx.Client(transport=httpx.MockTransport(crawl))
+        slack_client = httpx.Client(transport=httpx.MockTransport(notify))
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(main, "SUUMO_DATA_DIR", Path(directory)),
+            patch.object(main, "SPREADSHEET_ID", "test-id"),
+            patch.object(main, "SUUMO_SEARCH_URL", "https://example.invalid/search?area=sendai"),
+            patch.object(main, "SLACK_WEBHOOK_URL", webhook_url),
+            patch.object(main.httpx, "Client", side_effect=[crawl_client, slack_client]),
+            patch.object(main.time, "sleep") as sleep_mock,
+            patch.object(main.random, "uniform", return_value=0.5),
+            patch.object(main, "sync_with_spreadsheet") as sync,
+            patch.object(sys, "argv", ["suumo-tracker"]),
+            self.assertLogs(main.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(httpx.RemoteProtocolError):
+                main.main()
+            sync.assert_not_called()
+            self.assertEqual(list(Path(directory).rglob("*.json")), [])
+
+        self.assertEqual(pages, ["1", "2", "2", "2", "2"])
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [2.5, 5.5, 10.5, 20.5])
+        for attempt, log in enumerate(logs.output[:4], start=1):
+            self.assertIn(f"2ページ目, 試行={attempt}/4回目, RemoteProtocolError", log)
+        self.assertIn("リトライ上限に到達", logs.output[3])
+        self.assertEqual(len(notifications), 1)
+        self.assertIn("失敗工程: SUUMO取得\n例外型: RemoteProtocolError", notifications[0])
+        self.assertNotIn(sensitive_detail, notifications[0])
+        self.assertNotIn(webhook_url, notifications[0])
+        self.assertNotIn(sensitive_detail, "\n".join(logs.output))
+        self.assertNotIn(webhook_url, "\n".join(logs.output))
 
     def test_cli_reports_slack_failure_without_exposing_the_webhook_url(self):
         webhook_url = "https://example.invalid/slack-test-webhook"

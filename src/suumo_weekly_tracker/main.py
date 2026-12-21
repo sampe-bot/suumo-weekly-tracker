@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import ssl
 import time
 import unicodedata
 from datetime import date, datetime, timezone
@@ -45,6 +46,14 @@ HEADERS = {
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+RETRYABLE_REQUEST_ERRORS: tuple[type[httpx.RequestError], ...] = (
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 10.0, 20.0)  # 初回 + 最大3回リトライ
 RETRY_JITTER_RATIO: float = 0.25  # ベース待機時間の 0〜25% を加算
 MAX_RETRY_AFTER_SECONDS: float = 60.0  # これを超える Retry-After は長時間待機とみなし中止
@@ -136,18 +145,32 @@ def compute_retry_wait(base_delay: float, retry_after: float | None) -> float:
     return base_delay + jitter
 
 
+def _is_tls_cert_verification_error(exc: BaseException) -> bool:
+    """例外チェーン内に恒久的なTLS証明書検証エラーが含まれるか判定する"""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def get_with_retry(client: httpx.Client, url: httpx.URL, *, page: int) -> httpx.Response:
-    """読み取りタイムアウトと一時的な HTTP エラーをリトライする"""
+    """一時的な通信障害および一時的な HTTP エラーをリトライする"""
     max_retries = len(RETRY_BACKOFF_SECONDS)
     max_attempts = max_retries + 1
 
     for attempt in range(1, max_attempts + 1):
-        timeout = None
+        request_error: httpx.RequestError | None = None
         try:
             resp = client.get(url)
-        except httpx.ReadTimeout as exc:
-            timeout = exc
-            reason = "ReadTimeout"
+        except RETRYABLE_REQUEST_ERRORS as exc:
+            if _is_tls_cert_verification_error(exc):
+                raise
+            request_error = exc
+            reason = type(exc).__name__
             retry_after = None
         else:
             if resp.status_code not in RETRYABLE_STATUS_CODES:
@@ -180,8 +203,8 @@ def get_with_retry(client: httpx.Client, url: httpx.URL, *, page: int) -> httpx.
                 max_attempts,
                 reason,
             )
-            if timeout is not None:
-                raise timeout
+            if request_error is not None:
+                raise request_error
             resp.raise_for_status()
 
         wait_seconds = compute_retry_wait(RETRY_BACKOFF_SECONDS[attempt - 1], retry_after)
